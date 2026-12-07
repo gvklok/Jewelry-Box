@@ -1,25 +1,30 @@
-#!/home/gvklok/jewelrybox_venv/bin/python3
+#!/usr/bin/env python3
+"""Jewelry Box: show messages sent by email (or by text-to-email) on the e-paper display.
 
+The Pi checks a dedicated mailbox over IMAP. Any unread message from an allowed
+sender is shown on the screen. Texting the mailbox's address from a phone works
+too: the carrier delivers the text as an email.
+
+Send "clear" (alone, as the subject or body) to blank the screen.
+"""
+
+import email
+import email.policy
+import html
+import imaplib
 import logging
-import time
-import atexit
-from PIL import Image, ImageDraw, ImageFont
 import os
 import pwd  # For getting user home directory with sudo
-from zoneinfo import ZoneInfo  # Using zoneinfo for Python 3.11+
+import re
+import sys
+import time
+import atexit
+from email.utils import parseaddr
 
-# Set up logging
-logging.basicConfig(level=logging.INFO)
+from PIL import Image, ImageDraw, ImageFont
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.info("Starting Jewelry Box Script...")
-
-# --- Configuration ---
-# Load credentials from environment variables or a .env file
-# Set these before running:
-#   export JEWELRYBOX_BOT_TOKEN='your-token-here'
-#   export JEWELRYBOX_CHAT_ID='your-chat-id-here'
-# Or create a file at ~/.jewelrybox_env with:
-#   JEWELRYBOX_BOT_TOKEN=your-token-here
-#   JEWELRYBOX_CHAT_ID=your-chat-id-here
 
 # Determine the actual user's home directory, even when run with sudo
 if 'SUDO_USER' in os.environ:
@@ -27,91 +32,140 @@ if 'SUDO_USER' in os.environ:
 else:
     user_home = os.path.expanduser('~')
 
+
+# --- Configuration ---
+# Read from the environment (systemd's EnvironmentFile) or from ~/Desktop/.env.
+# See .env.example for the settings.
+
 def load_config():
-    """Load bot token and chat ID from environment variables or a config file."""
-    token = os.environ.get('JEWELRYBOX_BOT_TOKEN')
-    chat_id = os.environ.get('JEWELRYBOX_CHAT_ID')
+    config = {}
+    config_path = os.path.join(user_home, 'Desktop', '.env')
+    if os.path.exists(config_path):
+        with open(config_path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    key, value = line.split('=', 1)
+                    config[key.strip()] = value.strip().strip("'\"")
+    config.update({k: v for k, v in os.environ.items() if k.startswith('JEWELRYBOX_')})
 
-    # If not in env, try loading from a config file
-    if not token or not chat_id:
-        config_path = os.path.join(user_home, 'Desktop', '.env')
+    missing = [k for k in ('JEWELRYBOX_EMAIL', 'JEWELRYBOX_EMAIL_PASSWORD', 'JEWELRYBOX_ALLOWED_SENDERS')
+               if not config.get(k)]
+    if missing:
+        logging.error(f"Missing settings: {', '.join(missing)}. See .env.example.")
+        sys.exit(1)
 
-        if os.path.exists(config_path):
-            logging.info(f"Loading config from {config_path}")
-            with open(config_path, 'r') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith('#'):
-                        continue
-                    if '=' in line:
-                        key, value = line.split('=', 1)
-                        key = key.strip()
-                        value = value.strip().strip("'\"")
-                        if key == 'JEWELRYBOX_BOT_TOKEN':
-                            token = value
-                        elif key == 'JEWELRYBOX_CHAT_ID':
-                            chat_id = value
-
-    if not token:
-        logging.error("Bot token not found. Set JEWELRYBOX_BOT_TOKEN env var or create ~/.jewelrybox_env")
-        exit(1)
-    if not chat_id:
-        logging.error("Chat ID not found. Set JEWELRYBOX_CHAT_ID env var or create ~/.jewelrybox_env")
-        exit(1)
-
-    try:
-        chat_id = int(chat_id)
-    except ValueError:
-        logging.error(f"JEWELRYBOX_CHAT_ID must be an integer, got: {chat_id}")
-        exit(1)
-
-    return token, chat_id
+    allowed = [s.strip().lower() for s in config['JEWELRYBOX_ALLOWED_SENDERS'].split(',') if s.strip()]
+    return {
+        'email': config['JEWELRYBOX_EMAIL'],
+        # Google shows app passwords with spaces; IMAP wants them without.
+        'password': config['JEWELRYBOX_EMAIL_PASSWORD'].replace(' ', ''),
+        'imap_host': config.get('JEWELRYBOX_IMAP_HOST', 'imap.gmail.com'),
+        'poll_seconds': int(config.get('JEWELRYBOX_POLL_SECONDS', '30')),
+        'allowed_emails': {s for s in allowed if '@' in s},
+        # Phone numbers: compare the last 10 digits, so "+1 (555) 123-4567" matches 5551234567@carrier
+        'allowed_phones': {re.sub(r'\D', '', s)[-10:] for s in allowed if '@' not in s and re.sub(r'\D', '', s)},
+    }
 
 
-TOKEN, CHAT_ID = load_config()
-logging.info("Bot TOKEN and CHAT_ID loaded from config.")
+# --- Reading messages ---
+
+QUOTE_MARKERS = (
+    re.compile(r'^On .+ wrote:\s*$'),          # Gmail / Apple Mail reply header
+    re.compile(r'^-{2,}\s*Original Message', re.I),
+    re.compile(r'^From: '),
+    re.compile(r'^Sent from my ', re.I),
+    re.compile(r'^Get Outlook for ', re.I),
+    re.compile(r'^--\s*$'),                     # signature separator
+)
+
+
+def sender_allowed(from_header, cfg):
+    addr = parseaddr(from_header or '')[1].lower()
+    if addr in cfg['allowed_emails']:
+        return True
+    # Texts arrive from addresses like 5551234567@vzwpix.com / 15551234567@mms.att.net
+    local = addr.split('@')[0]
+    digits = re.sub(r'\D', '', local)
+    return len(digits) >= 10 and digits[-10:] in cfg['allowed_phones']
+
+
+def sender_authenticated(msg):
+    """True if the receiving server verified the sender (SPF or DKIM pass), so a forged From is rejected."""
+    results = ' '.join(msg.get_all('Authentication-Results', [])).lower()
+    return 'spf=pass' in results or 'dkim=pass' in results
+
+
+def clean_text(text):
+    lines = []
+    for line in text.replace('\r', '').split('\n'):
+        stripped = line.strip()
+        if stripped.startswith('>') or any(p.match(stripped) for p in QUOTE_MARKERS):
+            break
+        lines.append(stripped)
+    return ' '.join(' '.join(lines).split())
+
+
+def html_to_text(markup):
+    markup = re.sub(r'(?is)<(script|style).*?</\1>', ' ', markup)
+    markup = re.sub(r'(?i)<br\s*/?>|</p>|</div>', '\n', markup)
+    return html.unescape(re.sub(r'<[^>]+>', ' ', markup))
+
+
+def message_text(msg):
+    """The words to display: the body's plain text (or HTML), else the subject."""
+    plain, rich = [], []
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        if ctype not in ('text/plain', 'text/html'):
+            continue
+        try:
+            content = part.get_content()
+        except Exception:
+            payload = part.get_payload(decode=True) or b''
+            content = payload.decode('utf-8', errors='replace')
+        (plain if ctype == 'text/plain' else rich).append(content)
+    body = clean_text('\n'.join(plain)) if plain else clean_text(html_to_text('\n'.join(rich)))
+    return body or ' '.join(str(msg.get('Subject', '')).split())
+
 
 # --- E-Paper Display Setup ---
 # Waveshare E-Paper library path
 libdir = os.path.join(user_home, 'e-Paper', 'RaspberryPi_JetsonNano', 'python', 'lib')
-if os.path.exists(libdir):
-    import sys
-    sys.path.append(libdir)
-    logging.info(f"Added {libdir} to Python path.")
-else:
-    logging.error(f"Waveshare e-Paper library directory not found at {libdir}")
-    exit(1)
-
 epd = None
-try:
-    from waveshare_epd import epd2in13b_V4  # Import the V4 B model driver
-    logging.info("Successfully imported epd2in13b_V4.")
-except Exception as e:
-    logging.error(f"Error importing Waveshare EPD driver: {e}")
-    exit(1)
+epd2in13b_V4 = None
+font18 = font24 = None
+EPD_WIDTH = EPD_HEIGHT = None
 
-try:
-    epd = epd2in13b_V4.EPD()
-    logging.info("Initializing e-Paper display...")
-    epd.init()
-    epd.Clear()
-    # Put display to sleep after initial clear to save power
-    epd.sleep()
-    logging.info("e-Paper display initialized, cleared, and put to sleep.")
-except Exception as e:
-    logging.error(f"Error initializing e-Paper display: {e}")
-    exit(1)
 
-# Get display dimensions
-EPD_WIDTH = epd.width
-EPD_HEIGHT = epd.height
-logging.info(f"Display dimensions: {EPD_WIDTH}x{EPD_HEIGHT}")
+def init_display():
+    global epd, epd2in13b_V4, font18, font24, EPD_WIDTH, EPD_HEIGHT
+    if not os.path.exists(libdir):
+        logging.error(f"Waveshare e-Paper library directory not found at {libdir}")
+        sys.exit(1)
+    sys.path.append(libdir)
+    try:
+        from waveshare_epd import epd2in13b_V4 as driver  # Import the V4 B model driver
+        epd2in13b_V4 = driver
+        epd = epd2in13b_V4.EPD()
+        logging.info("Initializing e-Paper display...")
+        epd.init()
+        epd.Clear()
+        # Put display to sleep after initial clear to save power
+        epd.sleep()
+        logging.info("e-Paper display initialized, cleared, and put to sleep.")
+    except Exception as e:
+        logging.error(f"Error initializing e-Paper display: {e}")
+        sys.exit(1)
 
-# Load default font
-fontdir = os.path.join(user_home, 'e-Paper', 'RaspberryPi_JetsonNano', 'python', 'pic')
-font18 = ImageFont.truetype(os.path.join(fontdir, 'Font.ttc'), 18)
-font24 = ImageFont.truetype(os.path.join(fontdir, 'Font.ttc'), 24)
-logging.info("Default fonts loaded.")
+    EPD_WIDTH = epd.width
+    EPD_HEIGHT = epd.height
+    logging.info(f"Display dimensions: {EPD_WIDTH}x{EPD_HEIGHT}")
+
+    fontdir = os.path.join(user_home, 'e-Paper', 'RaspberryPi_JetsonNano', 'python', 'pic')
+    font18 = ImageFont.truetype(os.path.join(fontdir, 'Font.ttc'), 18)
+    font24 = ImageFont.truetype(os.path.join(fontdir, 'Font.ttc'), 24)
+    atexit.register(cleanup)
 
 
 # --- Cleanup on exit ---
@@ -126,7 +180,14 @@ def cleanup():
         logging.error(f"Error during cleanup: {e}")
 
 
-atexit.register(cleanup)
+def clear_display():
+    try:
+        epd.init()
+        epd.Clear()
+        epd.sleep()
+        logging.info("E-paper display cleared.")
+    except Exception as e:
+        logging.error(f"Error clearing display: {e}")
 
 
 def display_message(text, font_size=18):
@@ -189,86 +250,82 @@ def display_message(text, font_size=18):
         logging.error(f"Error displaying message: {e}")
 
 
-# --- Telegram Bot Setup ---
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+# --- Mailbox polling ---
 
-logging.info("Telegram bot modules imported.")
+# Gmail sometimes files texts from carrier gateways as spam, so look there too.
+FOLDERS = ('INBOX', '[Gmail]/Spam')
 
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logging.info(f"Received /start command from {update.effective_user.id}")
-    # Check authorization first, before sending any welcome info
-    if update.effective_user.id != CHAT_ID:
-        logging.warning(f"Unauthorized user {update.effective_user.id} tried to use bot. Expected chat_id: {CHAT_ID}")
-        await update.message.reply_text('You are not authorized to control this bot.')
+def fetch_new_messages(cfg):
+    """Return the unread messages from allowed, verified senders (oldest first) and mark everything read."""
+    found = []
+    with imaplib.IMAP4_SSL(cfg['imap_host'], timeout=60) as imap:
+        imap.login(cfg['email'], cfg['password'])
+        for folder in FOLDERS:
+            status, _ = imap.select(f'"{folder}"')
+            if status != 'OK':
+                continue  # e.g. not a Gmail account: no Spam folder by that name
+            status, data = imap.uid('search', None, 'UNSEEN')
+            if status != 'OK' or not data or not data[0]:
+                continue
+            for uid in data[0].split():
+                # BODY.PEEK leaves it unread until we have handled it
+                status, parts = imap.uid('fetch', uid, '(BODY.PEEK[])')
+                raw = next((p[1] for p in parts if isinstance(p, tuple)), None) if status == 'OK' else None
+                imap.uid('store', uid, '+FLAGS', '(\\Seen)')
+                if raw is None:
+                    continue
+                msg = email.message_from_bytes(raw, policy=email.policy.default)
+                sender = msg.get('From', '')
+                if not sender_allowed(sender, cfg):
+                    logging.warning(f"Ignoring message from {parseaddr(sender)[1]!r}: not an allowed sender")
+                    continue
+                if not sender_authenticated(msg):
+                    logging.warning(f"Ignoring message claiming to be from {parseaddr(sender)[1]!r}: sender not verified")
+                    continue
+                try:
+                    sent = email.utils.parsedate_to_datetime(msg['Date']).timestamp()
+                except Exception:
+                    sent = 0
+                found.append((sent, msg))
+    found.sort(key=lambda item: item[0])
+    return [msg for _, msg in found]
+
+
+def handle(msg):
+    text = message_text(msg)
+    logging.info(f"Message from {parseaddr(msg.get('From', ''))[1]!r}: {text!r}")
+    if not text:
         return
-
-    await update.message.reply_text('Welcome to your Jewelry Box! Send me a message to display on the e-paper screen.')
-
-
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    message_text = update.message.text
-    logging.info(f"Received message from {user_id}: '{message_text}'")
-
-    if user_id != CHAT_ID:
-        logging.warning(f"Unauthorized message from {user_id}. Expected chat_id: {CHAT_ID}")
-        await update.message.reply_text('You are not authorized to send messages to this display.')
-        return
-
-    display_message(message_text, font_size=24)
-    await update.message.reply_text('Message sent to e-paper display!')
-
-
-async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    logging.info(f"Received /clear command from {user_id}")
-    if user_id != CHAT_ID:
-        logging.warning(f"Unauthorized user {user_id} tried to clear display. Expected chat_id: {CHAT_ID}")
-        await update.message.reply_text('You are not authorized to clear this display.')
-        return
-    try:
-        epd.init()
-        epd.Clear()
-        epd.sleep()
-        await update.message.reply_text('E-paper display cleared!')
-        logging.info("E-paper display cleared by command.")
-    except Exception as e:
-        logging.error(f"Error clearing display via command: {e}")
-        await update.message.reply_text(f'Error clearing display: {e}')
-
-
-async def shutdown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    logging.info(f"Received /shutdown command from {user_id}")
-    if user_id != CHAT_ID:
-        logging.warning(f"Unauthorized user {user_id} tried to shutdown. Expected chat_id: {CHAT_ID}")
-        await update.message.reply_text('You are not authorized to shutdown the bot.')
-        return
-
-    await update.message.reply_text('Shutting down bot. The display will remain as is. Restart the script on the Pi to resume.')
-    logging.info("Bot shutting down gracefully.")
-    await context.application.stop()
+    if text.strip().lower() in ('clear', '/clear'):
+        clear_display()
+    else:
+        display_message(text, font_size=24)
 
 
 def main():
-    logging.info("Building Telegram bot application...")
-    application = Application.builder().token(TOKEN).job_queue(None).build()
+    cfg = load_config()
+    logging.info(f"Watching {cfg['email']} every {cfg['poll_seconds']}s for "
+                 f"{len(cfg['allowed_emails'])} email address(es) and {len(cfg['allowed_phones'])} phone number(s).")
+    init_display()
 
-    # Command handlers
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CommandHandler("clear", clear_command))
-    application.add_handler(CommandHandler("shutdown", shutdown_command))
-
-    # Message handler (for any text message)
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-
-    logging.info("Polling for Telegram updates...")
-    application.run_polling(
-        allowed_updates=[Update.MESSAGE],  # Pass as a list
-        poll_interval=1.0,                 # Seconds between polls (prevents hammering on reconnect)
-    )
+    delay = cfg['poll_seconds']
+    while True:
+        try:
+            messages = fetch_new_messages(cfg)
+            # Only the newest one would stay on screen, and each e-ink refresh takes ~15 s.
+            if messages:
+                handle(messages[-1])
+            delay = cfg['poll_seconds']
+        except imaplib.IMAP4.error as e:
+            # Usually a wrong or revoked app password. Keep retrying slowly rather than exiting.
+            logging.error(f"Mailbox login/command failed: {e}")
+            delay = 300
+        except Exception as e:
+            # Network down, DNS not ready after boot, clock not yet synced (TLS), etc.
+            logging.warning(f"Could not check mail ({type(e).__name__}: {e}); retrying.")
+            delay = min(max(delay * 2, 15), 300)
+        time.sleep(delay)
 
 
 if __name__ == "__main__":
@@ -276,5 +333,3 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         logging.info("Exiting script due to KeyboardInterrupt.")
-    except Exception as e:
-        logging.critical(f"An unhandled error occurred: {e}", exc_info=True)
