@@ -5,6 +5,8 @@ The Pi checks a dedicated mailbox over IMAP. Any unread message from an allowed
 sender is shown on the screen. Texting the mailbox's address from a phone works
 too: the carrier delivers the text as an email.
 
+New mail is pushed to the box with IMAP IDLE, so it shows within seconds.
+
 Send "clear" (alone, as the subject or body) to blank the screen.
 """
 
@@ -61,7 +63,6 @@ def load_config():
         # Google shows app passwords with spaces; IMAP wants them without.
         'password': config['JEWELRYBOX_EMAIL_PASSWORD'].replace(' ', ''),
         'imap_host': config.get('JEWELRYBOX_IMAP_HOST', 'imap.gmail.com'),
-        'poll_seconds': int(config.get('JEWELRYBOX_POLL_SECONDS', '30')),
         'allowed_emails': {s for s in allowed if '@' in s},
         # Phone numbers: compare the last 10 digits, so "+1 (555) 123-4567" matches 5551234567@carrier
         'allowed_phones': {re.sub(r'\D', '', s)[-10:] for s in allowed if '@' not in s and re.sub(r'\D', '', s)},
@@ -250,46 +251,110 @@ def display_message(text, font_size=18):
         logging.error(f"Error displaying message: {e}")
 
 
-# --- Mailbox polling ---
+# --- Mailbox watching ---
+#
+# The box holds one connection open and uses IMAP IDLE: Gmail tells it the moment new
+# mail lands in the inbox, so messages show within seconds. Every IDLE_SECONDS it also
+# drops the connection, reconnects and checks the inbox and Spam from scratch. That
+# catches mail filed as spam (IDLE only watches the inbox) and recovers from a
+# connection that died silently, so the worst case is the old polling behaviour.
 
 # Gmail sometimes files texts from carrier gateways as spam, so look there too.
 FOLDERS = ('INBOX', '[Gmail]/Spam')
+IDLE_SECONDS = 300
 
 
-def fetch_new_messages(cfg):
-    """Return the unread messages from allowed, verified senders (oldest first) and mark everything read."""
+def connect(cfg):
+    imap = imaplib.IMAP4_SSL(cfg['imap_host'], timeout=60)
+    imap.login(cfg['email'], cfg['password'])
+    return imap
+
+
+def fetch_new_messages(imap, cfg):
+    """Return the unread messages from allowed, verified senders (oldest first) and mark everything read.
+
+    Leaves the inbox selected, ready for IDLE.
+    """
     found = []
-    with imaplib.IMAP4_SSL(cfg['imap_host'], timeout=60) as imap:
-        imap.login(cfg['email'], cfg['password'])
-        for folder in FOLDERS:
-            status, _ = imap.select(f'"{folder}"')
-            if status != 'OK':
-                continue  # e.g. not a Gmail account: no Spam folder by that name
-            status, data = imap.uid('search', None, 'UNSEEN')
-            if status != 'OK' or not data or not data[0]:
+    for folder in reversed(FOLDERS):  # inbox last, so it stays selected
+        status, _ = imap.select(f'"{folder}"')
+        if status != 'OK':
+            continue  # e.g. not a Gmail account: no Spam folder by that name
+        status, data = imap.uid('search', None, 'UNSEEN')
+        if status != 'OK' or not data or not data[0]:
+            continue
+        for uid in data[0].split():
+            # BODY.PEEK leaves it unread until we have handled it
+            status, parts = imap.uid('fetch', uid, '(BODY.PEEK[])')
+            raw = next((p[1] for p in parts if isinstance(p, tuple)), None) if status == 'OK' else None
+            imap.uid('store', uid, '+FLAGS', '(\\Seen)')
+            if raw is None:
                 continue
-            for uid in data[0].split():
-                # BODY.PEEK leaves it unread until we have handled it
-                status, parts = imap.uid('fetch', uid, '(BODY.PEEK[])')
-                raw = next((p[1] for p in parts if isinstance(p, tuple)), None) if status == 'OK' else None
-                imap.uid('store', uid, '+FLAGS', '(\\Seen)')
-                if raw is None:
-                    continue
-                msg = email.message_from_bytes(raw, policy=email.policy.default)
-                sender = msg.get('From', '')
-                if not sender_allowed(sender, cfg):
-                    logging.warning(f"Ignoring message from {parseaddr(sender)[1]!r}: not an allowed sender")
-                    continue
-                if not sender_authenticated(msg):
-                    logging.warning(f"Ignoring message claiming to be from {parseaddr(sender)[1]!r}: sender not verified")
-                    continue
-                try:
-                    sent = email.utils.parsedate_to_datetime(msg['Date']).timestamp()
-                except Exception:
-                    sent = 0
-                found.append((sent, msg))
+            msg = email.message_from_bytes(raw, policy=email.policy.default)
+            sender = msg.get('From', '')
+            if not sender_allowed(sender, cfg):
+                logging.warning(f"Ignoring message from {parseaddr(sender)[1]!r}: not an allowed sender")
+                continue
+            if not sender_authenticated(msg):
+                logging.warning(f"Ignoring message claiming to be from {parseaddr(sender)[1]!r}: sender not verified")
+                continue
+            try:
+                sent = email.utils.parsedate_to_datetime(msg['Date']).timestamp()
+            except Exception:
+                sent = 0
+            found.append((sent, msg))
     found.sort(key=lambda item: item[0])
     return [msg for _, msg in found]
+
+
+def wait_for_mail(imap, timeout):
+    """IDLE on the selected mailbox. True when new mail arrived; False when the wait timed out.
+
+    After a timeout the connection can't be reused (the socket is left mid-read), so the
+    caller must reconnect. Python's imaplib has no IDLE before 3.14, hence the raw commands.
+    """
+    tag = imap._new_tag().decode()
+    imap.send(f'{tag} IDLE\r\n'.encode())
+    reply = imap.readline()
+    if not reply.startswith(b'+'):
+        raise imaplib.IMAP4.abort(f"server refused IDLE: {reply!r}")
+
+    imap.sock.settimeout(timeout)
+    try:
+        while True:
+            line = imap.readline()
+            if not line:
+                raise imaplib.IMAP4.abort("connection closed during IDLE")
+            if line.rstrip().endswith(b'EXISTS'):  # "* 12 EXISTS": a message was added
+                break
+            if line.startswith(b'* BYE'):
+                raise imaplib.IMAP4.abort(f"server closed IDLE: {line!r}")
+            # Anything else (flag changes, expunges) is not news for us.
+    except TimeoutError:
+        return False
+
+    # End IDLE and read up to its tagged completion before sending more commands.
+    imap.sock.settimeout(60)
+    imap.send(b'DONE\r\n')
+    while True:
+        line = imap.readline()
+        if not line:
+            raise imaplib.IMAP4.abort("connection closed ending IDLE")
+        if line.startswith(tag.encode()):
+            return True
+
+
+def close(imap):
+    try:
+        imap.shutdown()
+    except Exception:
+        pass
+
+
+def show_newest(messages):
+    # Only the newest one would stay on screen, and each e-ink refresh takes ~15 s.
+    if messages:
+        handle(messages[-1])
 
 
 def handle(msg):
@@ -305,18 +370,24 @@ def handle(msg):
 
 def main():
     cfg = load_config()
-    logging.info(f"Watching {cfg['email']} every {cfg['poll_seconds']}s for "
-                 f"{len(cfg['allowed_emails'])} email address(es) and {len(cfg['allowed_phones'])} phone number(s).")
+    logging.info(f"Watching {cfg['email']} for {len(cfg['allowed_emails'])} email address(es) "
+                 f"and {len(cfg['allowed_phones'])} phone number(s).")
     init_display()
 
-    delay = cfg['poll_seconds']
+    delay = 0
     while True:
+        imap = None
         try:
-            messages = fetch_new_messages(cfg)
-            # Only the newest one would stay on screen, and each e-ink refresh takes ~15 s.
-            if messages:
-                handle(messages[-1])
-            delay = cfg['poll_seconds']
+            imap = connect(cfg)
+            delay = 0
+            show_newest(fetch_new_messages(imap, cfg))
+            while wait_for_mail(imap, IDLE_SECONDS):
+                show_newest(fetch_new_messages(imap, cfg))
+            # Timed out: fall through, reconnect and do a full check.
+        except imaplib.IMAP4.abort as e:
+            # Connection dropped (Wi-Fi blip, Gmail closing it). Reconnect.
+            logging.warning(f"Mail connection lost ({e}); reconnecting.")
+            delay = min(max(delay * 2, 5), 300)
         except imaplib.IMAP4.error as e:
             # Usually a wrong or revoked app password. Keep retrying slowly rather than exiting.
             logging.error(f"Mailbox login/command failed: {e}")
@@ -325,6 +396,9 @@ def main():
             # Network down, DNS not ready after boot, clock not yet synced (TLS), etc.
             logging.warning(f"Could not check mail ({type(e).__name__}: {e}); retrying.")
             delay = min(max(delay * 2, 15), 300)
+        finally:
+            if imap is not None:
+                close(imap)
         time.sleep(delay)
 
 
