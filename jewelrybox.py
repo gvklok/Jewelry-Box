@@ -152,10 +152,10 @@ def init_display():
         epd = epd2in13b_V4.EPD()
         logging.info("Initializing e-Paper display...")
         epd.init()
-        epd.Clear()
-        # Put display to sleep after initial clear to save power
+        # No Clear() here: e-ink keeps its picture without power, so the last message
+        # survives restarts, reboots and power cuts. Send "clear" to blank it.
         epd.sleep()
-        logging.info("e-Paper display initialized, cleared, and put to sleep.")
+        logging.info("e-Paper display initialized and put to sleep (screen left as it was).")
     except Exception as e:
         logging.error(f"Error initializing e-Paper display: {e}")
         sys.exit(1)
